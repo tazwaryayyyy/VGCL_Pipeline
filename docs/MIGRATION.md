@@ -1,250 +1,105 @@
 # VGCL Phase 0: Historical Architecture & Migration Record
 
-## Executive Notice: Development Frozen
+## Executive Notice
 
-This document is a retrospective engineering record detailing the structural and architectural migrations executed across the development of the **VGCL Phase 0** pipeline through its V7 experimental freeze (`98398d6e49736d83fa3c39560d4d556a8a760419`, `11 September 2026`) and its V8 security-hardening freeze (`phase0-experiment-freeze-v8`, `19 November 2026`).
+This document records the architectural and behavioral migrations across **VGCL Phase 0** through the V7 experimental freeze (`phase0-experiment-freeze-v7`, `98398d6e49736d83fa3c39560d4d556a8a760419`, 11 September 2026), the V8 security-hardening freeze (`phase0-experiment-freeze-v8`, `126ed4351ef2a7176b94004babaafb2ad7dad968`, 19 November 2026), and the V9 integrity maintenance candidate (PR #1, implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`, merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02`, untagged).
 
-The migration procedures described below document how the pipeline evolved from early unconstrained prototypes into the audited V7 architecture and hardened V8 execution boundary. They are preserved for historical provenance and reproducibility analysis, not as instructions for active development.
-
----
-
-## 1. Summary of Major Systemic Migrations
-
-Over the course of revisions V1 through V8, six major systemic migrations were executed to resolve scientific, engineering, and security vulnerabilities:
-
-```
-[Early Prototype]
-Paradigm-Driven Generation ──> Local Execution Attempt ──> Flat File Storage
-                                      │
-                                      ▼ (Audits Revealed Flaws)
-                             - Memory crashes on local GPU
-                             - PRNG fake difficulty
-                             - Silent fallback contamination
-                             - Evaluation data leakage
-                             - Semantic drift in subtypes
-                             - Untrusted in-process exec() / pickle IPC / trust_remote_code=True
-                                      │
-                                      ▼ (Architectural & Security Repairs)
-[Final V7 + V8 Frozen State]
-Two-Stage Execution Split (Local API Generation + Remote GPU Probing)
-      │
-      ├──> Local Hardware Guard & trust_remote_code=False (base_model_prober.py)
-      ├──> Centralized Fail-Closed Sandbox Execution (isolated_executor.py)
-      ├──> Authoritative Primary Eligibility Gating (quality_gates.py)
-      ├──> Strict Auxiliary Segregation of Fallback Outputs
-      ├──> Cryptographic Provenance Hashing (SHA-256)
-      └──> Dual SQLite + JSONL Ledger (experiment_ledger.py)
-```
+No empirical fine-tuning comparison has been executed. These migration notes describe software, data-contract, and methodological integrity transitions rather than empirical model training outcomes.
 
 ---
 
-## 2. Detailed Architectural Transitions
+## 1. Summary of Major Systemic Migrations (V1–V9 Candidate)
 
-### A. Transition from Paradigm-Driven to Failure-Targeted Generation
-- **Historical State**: Early prototypes prompted the generator model for general competitive programming problems categorized under broad algorithmic themes (e.g., "monotonic queue problems").
-- **Vulnerability**: Generating problems within an algorithmic theme provided no evidence that the problems addressed empirical execution weaknesses of the base model ($\theta_{\text{base}}$).
-- **Migration**: Replaced thematic prompts with explicit failure cluster specifications (`FC_01` through `FC_08`), backed by execution-grounded failure classification (`failure_mapper.py`).
+1. **V1–V2 (Calibration Leakage Removal)**: Excluded HumanEval and MBPP-test from calibration; restricted calibration to `google-research-datasets/mbpp` (`train` split).
+2. **V3–V5 (Verification & Scale Hardening)**: Added AST reference independence (`0.85`), Types A–F subtype checks, 1-shot syntax repair, `EXPERIMENTAL_GENERATOR_POLICY`, Phase A complexity-aware scale caps ($N \le 5$ / $N \le 8$), and Phase B multi-scale AST regime validation ($N \ge 5000$).
+3. **V6 (Real Probing & Target Attribution)**: Replaced PRNG difficulty simulation with `BaseModelProber` (`Qwen/Qwen2.5-1.5B-Instruct`), added deterministic failure classification (`failure_mapper.py`), and added `CLUSTER_SUBTYPE_COMPATIBILITY`.
+4. **V7 (Two-Stage Probing & Primary Gating)**: Split local generation (`--mode local` -> `data/v7_probe_manifest.jsonl`) from remote GPU probing (`kaggle_probe.py`) and local ingestion (`merge_probe_results.py`), added the local Qwen hardware guard, quarantined fallback outputs to `data/v7_auxiliary_curriculum.jsonl`, and enforced control symmetry (`uniform_generation.py`).
+5. **V8 (Fail-Closed Execution Isolation)**: Replaced in-process `exec()` and `multiprocessing` + `pickle` with `isolated_executor.py` (`ContainerSandbox` pinned by `@sha256` digest and `LinuxNamespaceSandbox` + seccomp-BPF), separate sandbox invocations per untrusted function, lossless tagged JSON IPC, and `trust_remote_code=False`.
+6. **V9 Maintenance Candidate (Statistical, Probe-Ingestion & Fallback Provenance Integrity)**: Fixed statistical test math/API/validation, closed outer-metadata spoofing paths in `merge_probe_results.py`, tightened `quality_gates.py`, and fixed 6-tuple syntax-retry fallback propagation.
 
-### B. Transition from Local Model Probing to the Two-Stage Local/Kaggle Architecture
-- **Historical State**: Early implementations attempted to load `Qwen/Qwen2.5-1.5B-Instruct` directly in the local developer environment (workstations with limited VRAM and system memory).
-- **Vulnerability**: Local execution caused system out-of-memory errors, disk exhaustion from downloading model weights, and unreliable timeouts.
-- **Migration**:
-  1. Divided the pipeline into two decoupled execution stages:
-     - **Stage 1 (Local)**: API candidate generation, pre-oracle syntax repair, AST reference independence gating, subtype validation, two-phase differential verification, and CFG deduplication. Emits `data/v7_probe_manifest.jsonl`.
-     - **Stage 2 (Remote GPU Host)**: `kaggle_probe.py` loads `Qwen/Qwen2.5-1.5B-Instruct` on a compliant GPU host, runs greedy Pass@1 and sampled Pass@10 execution probing, and exports structured results with cryptographic hashes to `data/v7_kaggle_probe_results.jsonl`.
-  2. Implemented a strict **Local Hardware Guard** in `base_model_prober.py` that intercepts any local attempt to load Qwen weights and raises a descriptive `RuntimeError`.
-  3. Implemented `merge_probe_results.py` to ingest remote probe outputs locally, verify cryptographic SHA-256 hashes against tampering, and perform primary eligibility gating.
+### Detailed V1-V8 migration rationale
 
-### C. Transition from PRNG Difficulty Simulation to Real Execution Probing
-- **Historical State**: Prior to V6, candidate difficulty was computed using pseudo-random number generator (PRNG) heuristics (`random.uniform`).
-- **Vulnerability**: Simulated difficulty was scientifically meaningless and could not support empirical claims regarding curriculum difficulty or learning progression.
-- **Migration**: Migrated to `BaseModelProber`, which measures real greedy Pass@1 and sampled Pass@10 ($k=10, T=0.8$) on `Qwen/Qwen2.5-1.5B-Instruct`. Empirical difficulty is formally defined as $1.0 - \text{Pass@10}$.
-
-### D. Transition from Single Dataset Streams to Primary vs. Auxiliary Segregation
-- **Historical State**: Earlier generation runs recorded all accepted candidates into a single curriculum file (`data/approved_curriculum.jsonl`), regardless of whether the generator model had fallen back to alternative models (`gemini-3.1-flash-lite`) during API rate-limit events.
-- **Vulnerability**: Fallback models introduced unmonitored generator variance, violating the invariant of an identical, controlled generation policy.
-- **Migration**:
-  - Implemented decoupled two-pass tracking of generator models and fallback events (`generator_model_pass1`, `generator_model_pass2`, `fallback_used_pass1`, `fallback_used_pass2`).
-  - Implemented `quality_gates.check_primary_eligibility`: candidates utilizing fallback are permanently routed to auxiliary datasets (`data/v7_auxiliary_curriculum.jsonl`) and prohibited from entering the primary dataset (`data/v7_approved_curriculum.jsonl`).
-
-### E. Transition from Unconstrained Retries to Cluster-Subtype Compatibility
-- **Historical State**: Subtype schedulers adaptively prioritized subtypes that had low acceptance counts, but without restricting which subtypes could be paired with which failure targets.
-- **Vulnerability**: The generator drifted into producing easy-to-generate subtypes that were semantically incompatible with the requested failure cluster (e.g., requesting infinite-loop termination failures but generating sliding-window extrema problems).
-- **Migration**: Enforced `CLUSTER_SUBTYPE_COMPATIBILITY` mapping inside `SubtypeScheduler.select()`, failing closed if a requested cluster has no valid compatible subtypes.
-
-### F. Transition from In-Process `exec()` and Multiprocessing `pickle` to Fail-Closed Isolation (V8)
-- **Historical State**: Through V7, `base_model_prober.py` evaluated combined candidate/reference/test-generator strings via in-process `exec()`, `legacy/audit_curriculum.py` used direct `exec()`, `oracle_refactor.py` and `legacy/verifier.py` used separate `multiprocessing` workers with `pickle` pipes and shared namespaces, and model loaders passed `trust_remote_code=True`.
-- **Vulnerability**: Untrusted generated code executed inside the model-owning process or unhardened workers with access to secrets, host filesystem paths, network sockets, or forgeable IPC channels, while `trust_remote_code=True` allowed arbitrary remote model-repo code execution.
-- **Migration**:
-  1. Consolidated all untrusted execution (`base_model_prober.py`, `oracle_refactor.py`, `legacy/verifier.py`, `legacy/audit_curriculum.py`) into `isolated_executor.py`.
-  2. Separated `generate_test_cases`, `solve`, and `solve_brute` into independent sandbox invocations with parent-side differential comparison over bounded lossless tagged JSON IPC (zero `pickle`).
-  3. Implemented three-process non-dumpable supervisor/trusted-runner/candidate boundaries with per-run nonce authentication inside `ContainerSandbox` (digest-pinned Python image, `--network none`, `--read-only`, `--cap-drop ALL`, `--user 65534:65534`, zero host mounts) and `LinuxNamespaceSandbox` (unprivileged namespaces, `pivot_root`, `setrlimit`, architecture-verified `seccomp-bpf`).
-  4. Added `kaggle_probe.py` fail-closed `get_active_sandbox()` preflight and enforced `trust_remote_code=False` across probing and calibration loaders.
+- **Failure targeting replaced thematic prompting.** Early candidates were classified mainly by broad algorithmic themes. V6 introduced `BaseModelProber`, `failure_mapper.py`, and measured target evidence so that a requested cluster was no longer treated as validated target attribution.
+- **PRNG difficulty was replaced by empirical execution.** Earlier pseudo-random difficulty values were not measurements of the frozen base model. V6 defined empirical difficulty as `1.0 - pass10` and used greedy Pass@1 plus sampled Pass@10 results.
+- **Local model loading became a two-stage workflow.** Limited local hardware could not reliably support Qwen weight loading. V7 kept generation and verification local, exported candidates for compliant GPU probing, and required local ingestion of the resulting probe records.
+- **Fallback output became auxiliary state.** Silent fallback to alternative Gemini models introduced generator variance. V7 added two-pass generator/fallback fields and required `quality_gates.check_primary_eligibility()` to exclude fallback-produced candidates from primary eligibility.
+- **Subtype scheduling became cluster-compatible.** Unconstrained retries could drift to easily generated subtypes unrelated to the requested failure. V6 and later releases enforce `CLUSTER_SUBTYPE_COMPATIBILITY` and route incompatible candidates to auxiliary or rejected status.
+- **V8 consolidated untrusted execution behind fail-closed sandboxes.** In-process `exec()`, `multiprocessing`/`pickle`, shared namespaces, and `trust_remote_code=True` were replaced by `isolated_executor.py`, separate candidate/reference/test-generator contexts, bounded tagged JSON IPC, and `trust_remote_code=False`.
 
 ---
 
-## 3. Historical Data Migration & Schema Backfill
+## 2. V9 Maintenance Candidate Behavioral & API Changes (`1e83162e95f6e4cd839c60b551c079c92eb6f16c`)
 
-When transitioning from the legacy flat-file format to the structured V7 SQLite ledger (`data/v7_experiment_ledger.db`), legacy records were imported using the following schema translation:
+No automatic migration utility is provided; callers and historical fixtures that violate the stricter V9 contracts must be updated explicitly.
 
-```python
-import json
-from cfg_dedup import compute_ast_hashes
-from experiment_ledger import ExperimentLedger, LedgerEntry
+### A. Statistical Analysis (`statistical_analysis.py`)
 
-ledger = ExperimentLedger(
-    db_path="data/v7_experiment_ledger.db",
-    jsonl_path="data/v7_approved_curriculum.jsonl",
-    aux_jsonl_path="data/v7_auxiliary_curriculum.jsonl",
-)
+- **Removed Misnamed Test**: `permutation_test_p_value()`—which previously computed a Welch t-statistic and Welch-Satterthwaite `df` but evaluated a normal-tail `math.erfc()` approximation—has been removed. Callers importing `permutation_test_p_value` must migrate to:
+  - `welch_t_test(x, y)` (default independent two-sample two-sided Welch's t-test)
+  - `paired_t_test(x, y)` (explicitly matched paired two-sided Student's t-test on $x - y$)
+  - `student_t_two_sided_p_value(t_stat, df)` (exact two-sided Student-t tail probability via `_regularized_incomplete_beta()`)
+- **Design Selection**: `VGCLStatisticalAnalyzer(alpha=0.05, minimum_detectable_effect=0.25, design="independent")` defaults to `"independent"` (matching `targeted_initial_seed=1000` vs `uniform_initial_seed=5000`); `"paired"` must be opted into explicitly and raises `ValueError` on unequal sample lengths.
+- **Missing Endpoints & Input Validation**: `run_full_statistical_audit(targeted_data, uniform_data, endpoint_tiers=None)` no longer substitutes `[0.0] * len(tgt_runs)` for missing control keys. Mismatched endpoint key sets raise `KeyError`; empty/non-dict mappings, empty series, non-1D arrays, booleans, strings, and `NaN`/`Inf` values raise `ValueError` or `TypeError`.
+- **Descriptive-Only Inference States**: When $n < 2$ (`NOT_EVALUATED_INSUFFICIENT_SAMPLES`) or variance is zero (`NOT_EVALUATED_ZERO_VARIANCE`, checked via `_exact_sample_variance()` to avoid float64 cancellation noise), `EndpointResult` populates descriptive means/stds/delta while setting `p_value`, `p_value_adjusted`, `statistically_significant`, `statistically_significant_adjusted`, `t_statistic`, `degrees_of_freedom`, `effect_size_cohens_d`, and `meets_minimum_detectable_effect` to `None`.
+- **Multiplicity & Reporting Guard**: `run_full_statistical_audit()` applies Holm-Bonferroni step-down adjustment within each declared tier (`PRIMARY`, `SECONDARY`, `UNSPECIFIED`). `print_publication_report()` is replaced by `print_statistical_report(audit_results, is_empirical=False, data_provenance="UNSPECIFIED")`, which raises `ValueError` if `is_empirical=True` is passed with synthetic, demo, illustrative, or unspecified provenance. `__main__` uses `_build_synthetic_demo_data()` tagged `SYNTHETIC_ILLUSTRATIVE_EXAMPLE`.
 
-legacy_path = "data/archive/run_08_pre_phase0_approved_curriculum/approved_curriculum.jsonl"
+### B. Remote Probe Ingestion (`merge_probe_results.py`)
 
-with open(legacy_path, "r", encoding="utf-8") as f:
-    for line in f:
-        if not line.strip():
-            continue
-        data = json.loads(line)
-        code = data.get("code", "")
-        ast_hash, cfg_hash, _ = compute_ast_hashes(code)
+- **Canonical `raw_probe_result` Schema**: Missing or non-dict `raw_probe_result` payloads are rejected (no longer defaulted to `{}`). When `problem_id` exists in the ledger, `raw_probe_result` must contain all 14 `ProbingResult` fields (`problem_id`, `base_model_id`, `probing_policy_version`, `probing_policy_hash`, `probe_timestamp`, `probe_seeds`, `pass1`, `pass10`, `empirical_difficulty`, `failure_cluster_id`, `failure_category`, `failure_evidence`, `tokenizer_vocab_size`, `tokenizer_name_or_path`), with `0.0 <= pass1 <= pass10 <= 1.0` and `abs(empirical_difficulty - (1.0 - pass10)) <= 1e-6`.
+- **Digests**: Preserves `SHA-256[:16]` `probe_result_hash` verification over sorted canonical JSON (`allow_nan=False`) and additionally verifies `probe_result_sha256` if present. This verifies content integrity, not remote origin authentication.
+- **Ledger-Derived Condition & Cross-Checks**: `condition_type` (`TARGETED` vs `UNIFORM`) is derived from the local SQLite row's `target_failure_cluster` rather than trusted from the outer JSON record. `base_pass1`, `base_pass10`, `empirical_difficulty`, `target_validation_status`, and `target_evidence` are derived from `raw_probe_result` and the local ledger; any contradiction in outer fields raises `ValueError`.
+- **Evidence Reclassification**: For matched (`VALIDATED`) targeted probes, `failure_evidence` must include a non-empty string `exception_type` and string `error_msg`, and `failure_mapper.classify_failure()` must agree with `failure_cluster_id` (legacy minimal fixtures omitting runtime telemetry still reject contradicting exception types, though unrecorded telemetry cannot be independently verified).
+- **Duplicate Rejection & Batch Atomicity**: Rejects duplicate `problem_id` entries within the probes file and rejects re-merging into ledger rows that already carry a non-empty `probe_result_hash`. All records are validated in memory before any SQLite `UPDATE` or JSONL append occurs.
+- **Breaking Compatibility Note**: Legacy probe JSONL records lacking `raw_probe_result` or any of the 14 required `ProbingResult` keys, containing inconsistent pass/difficulty values, or re-targeting already-probed ledger rows will fail `merge_probe_results()`.
 
-        # Legacy items imported with explicit UNVERIFIED attribution status
-        entry = LedgerEntry(
-            problem_id=f"LEGACY_{data.get('seed', 0)}",
-            seed=data.get("seed", 0),
-            target_failure_cluster="FC_01_MICRO_CORRECTNESS",
-            monotonic_queue_subtype=data.get("paradigm", "Type A: sliding-window extrema"),
-            target_validation_status="UNVERIFIED",
-            target_evidence="{}",
-            probe_result_hash="",
-            generator_policy="EXPERIMENTAL_GENERATOR_POLICY",
-            primary_eligibility_status="AUXILIARY_NON_PRIMARY",
-            primary_eligibility_reason="Historical legacy record lacking empirical base-model probe trace",
-            verification_status="APPROVED",
-            ast_hash=ast_hash,
-            cfg_hash=cfg_hash,
-            code_content=code,
-            spec=data.get("spec", ""),
-        )
-        ledger.record_entry(entry)
+### C. Quality Gates & Syntax-Retry Provenance (`quality_gates.py`, `syntax_repair.py`, `targeted_generation.py`, `uniform_generation.py`)
+
+- `quality_gates.check_primary_eligibility()` now requires `target_evidence["exception_type"]` to be a non-empty `str` (and `error_msg`, if present, to be a `str`) for `TARGETED` primary eligibility, and consistently checks `fallback_used or fb_p1 or fb_p2` when assigning `AUXILIARY_NON_PRIMARY`.
+- `syntax_repair.regenerate_syntax_component()` accepts both 4-tuple mocked `llm_caller` returns and 6-tuple `_call_llm_paced()` returns `(text, model, latency, api_calls, fallback_used, fallback_reason)`, recording `model_name`, `fallback_used`, and `fallback_reason` in `retry_provenance`.
+- `run_targeted_generation_pipeline()` and `run_uniform_generation_pipeline()` propagate syntax-retry fallback metadata into `gen_fallback_used`, `gen_fallback_reason`, and `effective_model`, preventing candidates rescued by a fallback model during syntax retry from entering `PRIMARY_ELIGIBLE`.
+
+---
+
+## 3. Historical Data Schema Reference (Pre-V7 Flat Files to SQLite Ledger)
+
+Historical pre-Phase-0 flat files (`data/archive/run_08_pre_phase0_approved_curriculum/approved_curriculum.jsonl`) lacked empirical base-model probing (`target_validation_status="UNVERIFIED"`, `probe_result_hash=""`, `primary_eligibility_status="AUXILIARY_NON_PRIMARY"`) and remain excluded from `ExperimentLedger.get_primary_entries()`. Note that under V9 `merge_probe_results.py`, such historical records cannot be retroactively promoted to `PRIMARY_ELIGIBLE` without a valid canonical `raw_probe_result` matching an unmerged local ledger entry.
+
+The legacy flat-file representation was later mapped into the 37-column ledger format. That 37-column layout is a historical V7-compatible description, not the earlier flat-file schema; the implementation creates a smaller base table and adds V7/V6 provenance columns with idempotent `ALTER TABLE` calls. The historical migration fields included:
+
+```text
+problem_id, seed, timestamp, generator_model, generator_version, prompt_hash,
+target_failure_cluster, monotonic_queue_subtype,
+target_validation_status, target_evidence, probe_result_hash,
+generator_policy, generator_model_pass1, generator_model_pass2,
+fallback_used, fallback_used_pass1, fallback_used_pass2,
+fallback_reason, fallback_reason_pass1, fallback_reason_pass2,
+primary_eligibility_status, primary_eligibility_reason,
+base_pass1, base_pass10, empirical_difficulty,
+oracle_confidence, phase_a_pass_count, phase_b_pass,
+verification_status, ast_hash, cfg_hash, similarity_score,
+acceptance_reason, reviewer_override, quarantine_reference,
+code_content, spec
 ```
 
+Historical records could not supply real probing fields, so their probe and target-attribution fields remained unverified or empty. The ledger implementation supports V7 column backfill, but this document does not claim automatic promotion of legacy records; promotion requires a matching canonical `raw_probe_result` and an unmerged ledger entry.
+
 ---
 
-## 4. Final Frozen Execution Commands
-
-To replicate the execution workflow of the final frozen V7 + V8 architecture (requires a compliant container runtime with the pinned Python digest image cached, or a Linux host passing `LinuxNamespaceSandbox` capability checks):
+## 4. Current Execution Commands
 
 ```bash
-# 0. Pull pinned sandbox image if using container isolation
-docker pull python@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
-
 # 1. Local Candidate Generation & Oracle Verification (Targeted)
 python targeted_generation.py --target-failure-cluster FC_01_MICRO_CORRECTNESS --num-samples 50 --mode local
 
 # 2. Local Candidate Generation & Oracle Verification (Uniform Control)
 python uniform_generation.py --num-samples 50 --mode local
 
-# 3. Remote Base-Model Probing (Executed on compliant GPU host)
-python kaggle_probe.py --manifest data/v7_probe_manifest.jsonl --output data/v7_kaggle_probe_results.jsonl
+# 3. Remote Base-Model Probing (Executed on compliant GPU host with Docker/Podman or Linux namespaces)
+python kaggle_probe.py --input data/v7_probe_manifest.jsonl --output data/v7_kaggle_probe_results.jsonl
 
 # 4. Local Ingestion & Primary Eligibility Merge
 python merge_probe_results.py --probes data/v7_kaggle_probe_results.jsonl
 
-# 5. Full Integration & Security Test Verification (179 tests via pytest.ini)
+# 5. Full Integration & Security Test Verification (208 tests across pytest.ini; requires compliant sandbox)
 VGCL_REQUIRE_SANDBOX=1 pytest -v
 ```
-```
-
-*(Note: verify `experiment_ledger.py` really has 37 columns as written in `CREATE TABLE IF NOT EXISTS ledger` — yes, the schema block itself in `REPRODUCIBILITY.md` has 37 columns, whereas the old text said "32 structured fields". Fixing "32" to "37" removes an internal mismatch in the doc!)*
-
----
-
-### 3. Step-by-Step Git Commands (Clean Squash to `main`, Branch Deletion, `v8` Tag, Archive)
-
-Run these commands inside `D:\desktopnew\RES\vgcl_pipeline`:
-
-#### Step 1: Update the 4 `.md` files on `sec/sandbox-hardening-final` and verify CI
-
-```powershell
-git checkout sec/sandbox-hardening-final
-git status
-```
-
-Save the updated contents above into `README.md`, `docs/EXPERIMENT_FREEZE.md`, `docs/REPRODUCIBILITY.md`, and `docs/MIGRATION.md`, then verify:
-
-```powershell
-git diff --check
-python -m compileall -q -x "(\.venv|legacy/salvage_and_audit\.py|legacy/test_llm\.py)" .
-pytest -v
-```
-
-Commit the doc updates on `sec/sandbox-hardening-final` and push so GitHub Actions confirms green on the branch before touching `main`:
-
-```powershell
-git add README.md docs/EXPERIMENT_FREEZE.md docs/REPRODUCIBILITY.md docs/MIGRATION.md
-git commit -m "docs: update README and freeze docs for V8 security hardening"
-git push origin sec/sandbox-hardening-final
-```
-
-Wait until **GitHub -> Actions** passes green on `sec/sandbox-hardening-final` (usually a couple of minutes; since `.md` changes sit alongside the workflow, let it finish green before squashing).
-
-#### Step 2: Confirm `main` is still clean at `acbea49` and squash-merge once
-
-```powershell
-git fetch origin --tags --prune
-git checkout main
-git pull --ff-only origin main
-git rev-parse HEAD
-```
-
-Confirm `git rev-parse HEAD` prints `acbea4949747a0966c2cc059418f960f5c506545`. Then squash-merge `sec/sandbox-hardening-final` onto `main`:
-
-```powershell
-git merge --squash sec/sandbox-hardening-final
-git status
-git diff --cached --stat
-git diff --check --cached
-```
-
-Create the single clean commit on `main`:
-
-```powershell
-git commit -m "Harden candidate execution with isolated fail-closed sandboxes"
-```
-
-Push `main`:
-
-```powershell
-git push origin main
-```
-
-Wait for **GitHub -> Actions** on `main` to finish green so `main` itself has a passing badge/run recorded.
-
-#### Step 3: Verify empty diff, delete `sec/sandbox-hardening-final`, and push `phase0-experiment-freeze-v8`
-
-Confirm `main` and `sec/sandbox-hardening-final` have identical file contents (`git diff` prints nothing):
-
-```powershell
-git diff main sec/sandbox-hardening-final
-```
-
-Delete the remote and local branch (using `-D` because `--squash` does not link branch history):
-
-```powershell
-git push origin --delete sec/sandbox-hardening-final
-git branch -D sec/sandbox-hardening-final
-```
-
-Grab the final `main` commit SHA (save this exact 40-character hash for Stage 2!) and create + push the V8 annotated tag:
-
-```powershell
-git rev-parse HEAD
-git tag -a phase0-experiment-freeze-v8 -m "V8 freeze: fail-closed OS/container sandbox execution and documentation sync"
-git push origin phase0-experiment-freeze-v8
-```
-
-#### Step 4: Create GitHub Release and Archive (Optional Final Lock)
-
-1. On GitHub, go to **Releases -> Draft a new release**, select tag `phase0-experiment-freeze-v8`, title it `Phase 0 Security Hardening Freeze (V8)`, note that V7 research methodology/prompts/gating remain unchanged, execution is now fail-closed via `isolated_executor.py`, CI passed green, and no new GPU probing/training run was executed.
-2. When completely done (and after grabbing `git rev-parse HEAD` for Stage 2), archive `tazwaryayyyy/VGCL_Pipeline` in **Settings -> General -> Danger Zone -> Archive this repository** if you want it read-only again.
