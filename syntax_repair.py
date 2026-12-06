@@ -374,7 +374,17 @@ def regenerate_syntax_component(
         }
         return False, blocks, provenance, 0
 
-    raw_text, model_name, latency, api_calls = llm_caller(system_prompt, user_prompt)
+    llm_res = llm_caller(system_prompt, user_prompt)
+    if len(llm_res) == 6:
+        raw_text, model_name, latency, api_calls, retry_fallback_used, retry_fallback_reason = llm_res
+    elif len(llm_res) == 4:
+        raw_text, model_name, latency, api_calls = llm_res
+        retry_fallback_used = False
+        retry_fallback_reason = ""
+    else:
+        raise ValueError(
+            f"llm_caller returned unexpected tuple length {len(llm_res)} (expected 4 or 6)"
+        )
     extracted = parse_single_component_content(raw_text, header)
 
     diag, repaired = check_and_repair(extracted)
@@ -386,6 +396,9 @@ def regenerate_syntax_component(
             "component": component_name,
             "original_parse_error": original_error,
             "retry_succeeded": True,
+            "model_name": model_name,
+            "fallback_used": bool(retry_fallback_used),
+            "fallback_reason": str(retry_fallback_reason),
         }
         return True, new_blocks, provenance, api_calls
 
@@ -394,5 +407,8 @@ def regenerate_syntax_component(
         "component": component_name,
         "original_parse_error": original_error,
         "retry_succeeded": False,
+        "model_name": model_name,
+        "fallback_used": bool(retry_fallback_used),
+        "fallback_reason": str(retry_fallback_reason),
     }
     return False, blocks, provenance, api_calls

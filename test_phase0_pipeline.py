@@ -12,6 +12,7 @@ Validates end-to-end functionality across all 8 core Phase 0 modules:
 8. statistical_analysis.py
 """
 
+import math
 import os
 import shutil
 import tempfile
@@ -2130,6 +2131,524 @@ class TestPhase0Pipeline(unittest.TestCase):
         self.assertEqual(summary["auxiliary_routed"], 1)
         self.assertFalse(os.path.exists(approved_jsonl))
         self.assertTrue(os.path.exists(aux_jsonl))
+
+
+class TestStatisticalAnalysisIntegrity(unittest.TestCase):
+    """Regression suite for statistical_analysis.py (Findings A, B, C)."""
+
+    def test_01_no_misnamed_permutation_function(self):
+        import statistical_analysis
+        self.assertFalse(
+            hasattr(statistical_analysis, "permutation_test_p_value"),
+            "Misnamed normal-approximation function permutation_test_p_value must not exist",
+        )
+
+    def test_02_missing_control_endpoint_raises(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        analyzer = VGCLStatisticalAnalyzer()
+        with self.assertRaises(KeyError):
+            analyzer.run_full_statistical_audit(
+                {"Primary: Pass@1": [0.4, 0.5, 0.6], "Secondary: Pass@10": [0.7, 0.8, 0.9]},
+                {"Primary: Pass@1": [0.2, 0.3, 0.4]},
+            )
+
+    def test_03_missing_treatment_endpoint_raises(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        analyzer = VGCLStatisticalAnalyzer()
+        with self.assertRaises(KeyError):
+            analyzer.run_full_statistical_audit(
+                {"Primary: Pass@1": [0.4, 0.5, 0.6]},
+                {"Primary: Pass@1": [0.2, 0.3, 0.4], "Secondary: Pass@10": [0.5, 0.6, 0.7]},
+            )
+
+    def test_04_unequal_observation_counts(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer, welch_t_test
+        # Independent Welch t-test supports unequal n >= 2
+        t_stat, df, p_val, status = welch_t_test([0.42, 0.45, 0.43, 0.44], [0.15, 0.18, 0.16])
+        self.assertEqual(status, "EVALUATED")
+        self.assertIsNotNone(t_stat)
+        self.assertIsNotNone(df)
+        self.assertIsNotNone(p_val)
+        self.assertAlmostEqual(df, 3.95931478, places=6)
+        self.assertAlmostEqual(p_val, 1.69610705e-5, places=9)
+
+        # Paired design rejects unequal lengths
+        paired_analyzer = VGCLStatisticalAnalyzer(design="paired")
+        with self.assertRaises(ValueError):
+            paired_analyzer.evaluate_endpoint("Primary: Pass@1", [0.4, 0.5, 0.6], [0.1, 0.2])
+
+    def test_05_paired_vs_independent_handling(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        tgt = [0.45, 0.48, 0.46]
+        uni = [0.15, 0.18, 0.17]
+
+        ind_res = VGCLStatisticalAnalyzer(design="independent").evaluate_endpoint("Primary: P", tgt, uni)
+        pair_res = VGCLStatisticalAnalyzer(design="paired").evaluate_endpoint("Primary: P", tgt, uni)
+
+        self.assertEqual(ind_res.test_method, "welch_t_test")
+        self.assertEqual(pair_res.test_method, "paired_t_test")
+        self.assertAlmostEqual(ind_res.degrees_of_freedom, 4.0, places=6)
+        self.assertAlmostEqual(pair_res.degrees_of_freedom, 2.0, places=6)
+        # Paired differences [0.30, 0.30, 0.29] have very small SD -> much larger |t|
+        self.assertAlmostEqual(pair_res.t_statistic, 89.0, places=6)
+        self.assertAlmostEqual(pair_res.p_value, 0.0001262228, places=8)
+
+    def test_06_non_finite_and_invalid_values_rejected(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        analyzer = VGCLStatisticalAnalyzer()
+        for bad in ([0.1, float("nan"), 0.3], [0.1, float("inf"), 0.3], [0.1, float("-inf"), 0.3]):
+            with self.assertRaises(ValueError):
+                analyzer.evaluate_endpoint("Ep", bad, [0.1, 0.2, 0.3])
+        for bad_type in ([[0.1, 0.2], [0.3, 0.4]], [True, False, True], ["a", "b"], []):
+            with self.assertRaises((ValueError, TypeError)):
+                analyzer.evaluate_endpoint("Ep", bad_type, [0.1, 0.2, 0.3])
+
+    def test_07_insufficient_sample_sizes_not_evaluated(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        analyzer = VGCLStatisticalAnalyzer()
+        res = analyzer.evaluate_endpoint("Primary: Pass@1", [0.8], [0.2, 0.3, 0.4])
+        self.assertEqual(res.inference_status, "NOT_EVALUATED_INSUFFICIENT_SAMPLES")
+        self.assertIsNone(res.p_value)
+        self.assertIsNone(res.statistically_significant)
+        self.assertIsNone(res.t_statistic)
+        self.assertIsNone(res.degrees_of_freedom)
+        self.assertIsNone(res.effect_size_cohens_d)
+        self.assertAlmostEqual(res.targeted_mean, 0.8)
+
+    def test_08_zero_variance_handled_without_fabrication(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        analyzer = VGCLStatisticalAnalyzer()
+        # Zero variance in both groups (even with different means): inferential test not evaluated
+        res_both_zero = analyzer.evaluate_endpoint("Primary: Pass@1", [0.5, 0.5, 0.5], [0.2, 0.2, 0.2])
+        self.assertEqual(res_both_zero.inference_status, "NOT_EVALUATED_ZERO_VARIANCE")
+        self.assertIsNone(res_both_zero.p_value)
+        self.assertIsNone(res_both_zero.statistically_significant)
+        self.assertIsNone(res_both_zero.effect_size_cohens_d)
+        self.assertAlmostEqual(res_both_zero.absolute_delta, 0.3)
+
+        # Zero variance in one group only: Welch t-test IS well-defined (df = n_y - 1)
+        res_one_zero = analyzer.evaluate_endpoint("Primary: Pass@1", [0.5, 0.5, 0.5], [0.1, 0.2, 0.3])
+        self.assertEqual(res_one_zero.inference_status, "EVALUATED")
+        self.assertAlmostEqual(res_one_zero.degrees_of_freedom, 2.0, places=8)
+        self.assertAlmostEqual(res_one_zero.p_value, 0.0350987186, places=7)
+
+    def test_09_known_welch_test_cases_against_reference(self):
+        from statistical_analysis import welch_t_test, student_t_two_sided_p_value
+        # Independently verified against R / SciPy ttest_ind(equal_var=False)
+        t_stat, df, p_val, status = welch_t_test([1.0, 2.0, 3.0, 4.0, 5.0], [2.5, 3.5, 4.5])
+        self.assertEqual(status, "EVALUATED")
+        self.assertAlmostEqual(t_stat, -0.5477225575, places=8)
+        self.assertAlmostEqual(df, 5.8823529412, places=8)
+        self.assertAlmostEqual(p_val, 0.6040266914, places=8)
+
+        # Verify Cauchy df=1 exact analytical identity: P(|T_1| >= 1) = 0.5
+        self.assertAlmostEqual(student_t_two_sided_p_value(1.0, 1.0), 0.5, places=12)
+        # Verify df=2 exact analytical identity: P(|T_2| >= t) = 1 - t / sqrt(t^2 + 2)
+        # For t = sqrt(2): 1 - sqrt(2)/2 = 0.2928932188134525
+        self.assertAlmostEqual(student_t_two_sided_p_value(math.sqrt(2.0), 2.0), 1.0 - math.sqrt(2.0) / 2.0, places=12)
+
+    def test_10_invalid_endpoint_mappings_rejected(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        analyzer = VGCLStatisticalAnalyzer()
+        for bad_tgt, bad_uni in (
+            ({}, {"A": [1.0, 2.0]}),
+            ({"A": [1.0, 2.0]}, {}),
+            (["not", "a", "dict"], {"A": [1.0, 2.0]}),
+            ({"": [1.0, 2.0]}, {"": [1.0, 2.0]}),
+        ):
+            with self.assertRaises((ValueError, TypeError)):
+                analyzer.run_full_statistical_audit(bad_tgt, bad_uni)
+
+    def test_11_multiple_endpoints_and_hierarchy_adjustment(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer
+        analyzer = VGCLStatisticalAnalyzer(alpha=0.05)
+        tgt = {
+            "Primary: Cluster Pass@1": [0.45, 0.48, 0.46],
+            "Secondary: Overall Pass@1": [0.30, 0.32, 0.31],
+            "Secondary: Pass@10": [0.50, 0.55, 0.52],
+        }
+        uni = {
+            "Primary: Cluster Pass@1": [0.15, 0.18, 0.16],
+            "Secondary: Overall Pass@1": [0.25, 0.27, 0.26],
+            "Secondary: Pass@10": [0.48, 0.50, 0.49],
+        }
+        report = analyzer.run_full_statistical_audit(tgt, uni)
+        self.assertEqual(report["Primary: Cluster Pass@1"]["endpoint_tier"], "PRIMARY")
+        self.assertEqual(report["Secondary: Overall Pass@1"]["endpoint_tier"], "SECONDARY")
+        self.assertEqual(report["Secondary: Pass@10"]["endpoint_tier"], "SECONDARY")
+        # Single primary endpoint: adjusted == unadjusted
+        self.assertAlmostEqual(
+            report["Primary: Cluster Pass@1"]["p_value_adjusted"],
+            report["Primary: Cluster Pass@1"]["p_value"],
+            places=12,
+        )
+        # Two secondary endpoints: Holm-Bonferroni adjusts smaller p by *2
+        p_sec1 = report["Secondary: Overall Pass@1"]["p_value"]
+        p_sec2 = report["Secondary: Pass@10"]["p_value"]
+        self.assertLess(p_sec1, p_sec2)
+        self.assertAlmostEqual(report["Secondary: Overall Pass@1"]["p_value_adjusted"], min(1.0, p_sec1 * 2.0), places=12)
+        self.assertAlmostEqual(report["Secondary: Pass@10"]["p_value_adjusted"], min(1.0, p_sec2), places=12)
+
+    def test_12_synthetic_demo_cannot_be_marked_empirical(self):
+        from statistical_analysis import VGCLStatisticalAnalyzer, _build_synthetic_demo_data
+        analyzer = VGCLStatisticalAnalyzer()
+        tgt_demo, uni_demo, prov = _build_synthetic_demo_data()
+        report = analyzer.run_full_statistical_audit(tgt_demo, uni_demo)
+        with self.assertRaises(ValueError):
+            analyzer.print_statistical_report(report, is_empirical=True, data_provenance=prov)
+        with self.assertRaises(ValueError):
+            analyzer.print_statistical_report(report, is_empirical=True)
+
+
+class TestProbeResultIntegrity(unittest.TestCase):
+    """Adversarial regression suite for remote probe-result ingestion and gating."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.test_dir, "probe_sec.db")
+        self.approved_jsonl = os.path.join(self.test_dir, "probe_approved.jsonl")
+        self.aux_jsonl = os.path.join(self.test_dir, "probe_aux.jsonl")
+        self.probes_path = os.path.join(self.test_dir, "probes.jsonl")
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _seed_ledger(self, problem_id="PROB_SEC_01", cluster="FC_01_MICRO_CORRECTNESS", fallback=False):
+        ledger = ExperimentLedger(
+            db_path=self.db_path,
+            jsonl_path=self.approved_jsonl,
+            aux_jsonl_path=self.aux_jsonl,
+        )
+        entry = LedgerEntry(
+            problem_id=problem_id,
+            seed=2001,
+            target_failure_cluster=cluster,
+            monotonic_queue_subtype="Type A: sliding-window extrema",
+            target_validation_status="NOT_APPLICABLE" if cluster == "UNIFORM_CONTROL" else "PENDING_PROBE",
+            target_evidence="{}",
+            probe_result_hash="",
+            generator_model="gemini-3.1-flash-lite" if fallback else "gemini-3.6-flash",
+            generator_model_pass1="gemini-3.1-flash-lite" if fallback else "gemini-3.6-flash",
+            generator_model_pass2="gemini-3.6-flash",
+            fallback_used=fallback,
+            fallback_used_pass1=fallback,
+            primary_eligibility_status="AUXILIARY_NON_PRIMARY" if fallback else "PENDING_KAGGLE_PROBE",
+            phase_a_pass_count=20,
+            phase_b_pass=True,
+            verification_status="APPROVED",
+            ast_hash=f"ast_{problem_id}",
+            similarity_score=0.10,
+        )
+        ledger.record_entry(entry)
+        return ledger
+
+    def _make_raw_probe(self, problem_id="PROB_SEC_01", cluster="FC_01_MICRO_CORRECTNESS", **overrides):
+        from base_model_prober import BASE_MODEL_ID, PROBING_POLICY, _PROBING_POLICY_HASH
+        raw = {
+            "problem_id": problem_id,
+            "base_model_id": BASE_MODEL_ID,
+            "probing_policy_version": PROBING_POLICY["policy_version"],
+            "probing_policy_hash": _PROBING_POLICY_HASH,
+            "probe_timestamp": 1787770000.0,
+            "probe_seeds": [101, 102],
+            "pass1": 0.0,
+            "pass10": 0.0,
+            "empirical_difficulty": 1.0,
+            "failure_cluster_id": cluster,
+            "failure_category": "CORRECTNESS_FAILURE_MICRO" if cluster == "FC_01_MICRO_CORRECTNESS" else "SCALE_DIVERGENCE",
+            "failure_evidence": {
+                "exception_type": "MismatchError",
+                "error_msg": "Phase A mismatch",
+                "execution_time_s": 0.02,
+                "memory_usage_mb": 12.0,
+                "small_scale_passed": False,
+                "large_scale_failed": False,
+            },
+            "tokenizer_vocab_size": 151936,
+            "tokenizer_name_or_path": BASE_MODEL_ID,
+        }
+        raw.update(overrides)
+        return raw
+
+    def _make_outer_record(self, raw_probe, condition="TARGETED", target_cluster="FC_01_MICRO_CORRECTNESS", val_status="VALIDATED", **overrides):
+        import hashlib, json
+        from base_model_prober import BASE_MODEL_ID, PROBING_POLICY, _PROBING_POLICY_HASH
+        probe_hash = hashlib.sha256(json.dumps(raw_probe, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        rec = {
+            "problem_id": raw_probe["problem_id"],
+            "condition_type": condition,
+            "target_failure_cluster": target_cluster,
+            "monotonic_queue_subtype": "Type A: sliding-window extrema",
+            "target_validation_status": val_status,
+            "target_evidence": raw_probe["failure_evidence"],
+            "base_pass1": raw_probe["pass1"],
+            "base_pass10": raw_probe["pass10"],
+            "empirical_difficulty": raw_probe["empirical_difficulty"],
+            "probe_result_hash": probe_hash,
+            "probe_timestamp": raw_probe["probe_timestamp"],
+            "base_model_id": BASE_MODEL_ID,
+            "probing_policy_version": PROBING_POLICY["policy_version"],
+            "probing_policy_hash": _PROBING_POLICY_HASH,
+            "raw_probe_result": raw_probe,
+        }
+        rec.update(overrides)
+        return rec
+
+    def _write_and_merge(self, records):
+        import json
+        from merge_probe_results import merge_probe_results
+        with open(self.probes_path, "w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+        return merge_probe_results(
+            probes_path=self.probes_path,
+            db_path=self.db_path,
+            approved_jsonl=self.approved_jsonl,
+            aux_jsonl=self.aux_jsonl,
+        )
+
+    def test_01_modified_outer_validation_status_rejected(self):
+        ledger = self._seed_ledger()
+        raw = self._make_raw_probe(
+            failure_cluster_id="FC_02_SCALE_DIVERGENCE",
+            failure_category="SCALE_DIVERGENCE",
+            failure_evidence={"exception_type": "TimeoutError", "error_msg": "Timeout", "small_scale_passed": True, "large_scale_failed": True},
+        )
+        # Raw failed in FC_02 (so derived is UNVERIFIED), but outer lies and says VALIDATED
+        rec = self._make_outer_record(raw, val_status="VALIDATED")
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_02_modified_outer_evidence_rejected(self):
+        ledger = self._seed_ledger()
+        raw = self._make_raw_probe()
+        rec = self._make_outer_record(raw, target_evidence={"exception_type": "FabricatedError", "error_msg": "fake"})
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_03_modified_outer_pass1_and_pass10_rejected(self):
+        ledger = self._seed_ledger()
+        raw = self._make_raw_probe(pass1=0.0, pass10=0.0, empirical_difficulty=1.0)
+        for bad in ({"base_pass1": 1.0}, {"base_pass10": 1.0}):
+            rec = self._make_outer_record(raw, **bad)
+            with self.assertRaises(ValueError):
+                self._write_and_merge([rec])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_04_modified_outer_empirical_difficulty_rejected(self):
+        ledger = self._seed_ledger()
+        raw = self._make_raw_probe(pass1=0.0, pass10=0.0, empirical_difficulty=1.0)
+        rec = self._make_outer_record(raw, empirical_difficulty=0.2)
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_05_modified_condition_type_cannot_convert_targeted_to_uniform(self):
+        ledger = self._seed_ledger(problem_id="PROB_TGT_CONVERT", cluster="FC_01_MICRO_CORRECTNESS")
+        raw = self._make_raw_probe(problem_id="PROB_TGT_CONVERT", failure_cluster_id=None, failure_category=None, failure_evidence={})
+        rec = self._make_outer_record(
+            raw,
+            condition="UNIFORM",
+            target_cluster="UNIFORM_CONTROL",
+            val_status="NOT_APPLICABLE",
+        )
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_06_modified_problem_id_mismatch_rejected(self):
+        ledger = self._seed_ledger(problem_id="PROB_A")
+        raw = self._make_raw_probe(problem_id="PROB_B")
+        rec = self._make_outer_record(raw)
+        rec["problem_id"] = "PROB_A"
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_07_missing_raw_probe_payload_rejected(self):
+        import hashlib, json
+        self._seed_ledger()
+        empty_hash = hashlib.sha256(json.dumps({}, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        rec = {
+            "problem_id": "PROB_SEC_01",
+            "condition_type": "TARGETED",
+            "target_failure_cluster": "FC_01_MICRO_CORRECTNESS",
+            "target_validation_status": "VALIDATED",
+            "target_evidence": {"exception_type": "MismatchError"},
+            "probe_result_hash": empty_hash,
+            "base_model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+            "probing_policy_hash": self._make_raw_probe()["probing_policy_hash"],
+        }
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+
+    def test_08_malformed_raw_payload_rejected(self):
+        self._seed_ledger()
+        # Missing required fields in raw_probe_result even with matching digest
+        rec = self._make_outer_record(self._make_raw_probe())
+        bad_raw = {"problem_id": "PROB_SEC_01"}
+        rec["raw_probe_result"] = bad_raw
+        import hashlib, json
+        rec["probe_result_hash"] = hashlib.sha256(json.dumps(bad_raw, sort_keys=True).encode()).hexdigest()[:16]
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+
+        # Invalid empirical_difficulty != 1.0 - pass10 inside raw_probe_result
+        bad_diff_raw = self._make_raw_probe(pass1=0.0, pass10=0.0, empirical_difficulty=0.3)
+        with self.assertRaises(ValueError):
+            self._write_and_merge([self._make_outer_record(bad_diff_raw)])
+
+    def test_09_invalid_raw_digest_rejected(self):
+        self._seed_ledger()
+        raw = self._make_raw_probe()
+        rec = self._make_outer_record(raw, probe_result_hash="0000000000000000")
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+
+    def test_10_wrong_probing_model_rejected(self):
+        self._seed_ledger()
+        raw_bad_model = self._make_raw_probe(base_model_id="meta-llama/Llama-3-8B")
+        with self.assertRaises(ValueError):
+            self._write_and_merge([self._make_outer_record(raw_bad_model)])
+        raw_bad_tok = self._make_raw_probe(tokenizer_name_or_path="other/tokenizer")
+        with self.assertRaises(ValueError):
+            self._write_and_merge([self._make_outer_record(raw_bad_tok)])
+
+    def test_11_wrong_probing_policy_rejected(self):
+        self._seed_ledger()
+        raw_bad_pol = self._make_raw_probe(probing_policy_hash="deadbeefdeadbeef")
+        with self.assertRaises(ValueError):
+            self._write_and_merge([self._make_outer_record(raw_bad_pol)])
+        raw_bad_ver = self._make_raw_probe(probing_policy_version="v0_tampered")
+        with self.assertRaises(ValueError):
+            self._write_and_merge([self._make_outer_record(raw_bad_ver)])
+
+    def test_12_raw_cluster_inconsistent_with_requested_routes_auxiliary(self):
+        ledger = self._seed_ledger(cluster="FC_01_MICRO_CORRECTNESS")
+        raw = self._make_raw_probe(
+            failure_cluster_id="FC_04_BOUNDS_VIOLATION",
+            failure_category="BOUNDS_VIOLATION",
+            failure_evidence={"exception_type": "IndexError", "error_msg": "list index out of range"},
+        )
+        rec = self._make_outer_record(raw, val_status="UNVERIFIED")
+        summary = self._write_and_merge([rec])
+        self.assertEqual(summary["primary_approved"], 0)
+        self.assertEqual(summary["auxiliary_routed"], 1)
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_13_missing_or_contradictory_evidence_rejected(self):
+        ledger = self._seed_ledger(cluster="FC_01_MICRO_CORRECTNESS")
+        # Empty evidence claiming VALIDATED
+        raw_empty = self._make_raw_probe(failure_evidence={})
+        with self.assertRaises(ValueError):
+            self._write_and_merge([self._make_outer_record(raw_empty)])
+
+        # IndexError classifies as FC_04_BOUNDS_VIOLATION, contradicts FC_01_MICRO_CORRECTNESS
+        raw_contra = self._make_raw_probe(
+            failure_cluster_id="FC_01_MICRO_CORRECTNESS",
+            failure_category="CORRECTNESS_FAILURE_MICRO",
+            failure_evidence={
+                "exception_type": "IndexError",
+                "error_msg": "list index out of range",
+                "execution_time_s": 0.01,
+                "memory_usage_mb": 10.0,
+                "small_scale_passed": False,
+                "large_scale_failed": False,
+            },
+        )
+        with self.assertRaises(ValueError):
+            self._write_and_merge([self._make_outer_record(raw_contra)])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+
+    def test_14_duplicate_probe_records_rejected(self):
+        self._seed_ledger(problem_id="PROB_DUP_01")
+        raw = self._make_raw_probe(problem_id="PROB_DUP_01")
+        rec = self._make_outer_record(raw)
+        # Duplicate inside single file
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec, rec])
+        # Valid single merge succeeds, second merge into same DB is rejected
+        self._write_and_merge([rec])
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec])
+
+    def test_15_valid_targeted_uniform_and_auxiliary_routing(self):
+        ledger = self._seed_ledger(problem_id="PROB_T_OK", cluster="FC_01_MICRO_CORRECTNESS")
+        self._seed_ledger(problem_id="PROB_U_OK", cluster="UNIFORM_CONTROL")
+        self._seed_ledger(problem_id="PROB_A_FB", cluster="FC_01_MICRO_CORRECTNESS", fallback=True)
+
+        rec_t = self._make_outer_record(self._make_raw_probe(problem_id="PROB_T_OK"))
+        raw_u = self._make_raw_probe(
+            problem_id="PROB_U_OK",
+            pass1=0.0,
+            pass10=1.0,
+            empirical_difficulty=0.0,
+            failure_cluster_id=None,
+            failure_category=None,
+            failure_evidence={},
+        )
+        rec_u = self._make_outer_record(
+            raw_u,
+            condition="UNIFORM",
+            target_cluster="UNIFORM_CONTROL",
+            val_status="NOT_APPLICABLE",
+        )
+        rec_a = self._make_outer_record(self._make_raw_probe(problem_id="PROB_A_FB"))
+
+        summary = self._write_and_merge([rec_t, rec_u, rec_a])
+        self.assertEqual(summary["primary_approved"], 2)
+        self.assertEqual(summary["auxiliary_routed"], 1)
+        prim_ids = {e["problem_id"] for e in ledger.get_primary_entries()}
+        self.assertEqual(prim_ids, {"PROB_T_OK", "PROB_U_OK"})
+
+    def test_16_atomic_batch_validation_prevents_partial_commit(self):
+        ledger = self._seed_ledger(problem_id="PROB_BATCH_1")
+        self._seed_ledger(problem_id="PROB_BATCH_2")
+        rec1 = self._make_outer_record(self._make_raw_probe(problem_id="PROB_BATCH_1"))
+        rec2_bad = self._make_outer_record(self._make_raw_probe(problem_id="PROB_BATCH_2"), probe_result_hash="badhash")
+        with self.assertRaises(ValueError):
+            self._write_and_merge([rec1, rec2_bad])
+        self.assertEqual(len(ledger.get_primary_entries()), 0)
+        self.assertFalse(os.path.exists(self.approved_jsonl))
+
+
+class TestSyntaxRetryFallbackIntegrity(unittest.TestCase):
+    """Verifies syntax_repair works with 6-tuple _call_llm_paced and tracks retry fallback."""
+
+    def test_six_tuple_llm_caller_and_fallback_tracking(self):
+        blocks = {
+            "spec": "Return sum.",
+            "solve_opt": "def solve(nums):\n    return sum(nums)",
+            "solve_brute": "def solve_brute(nums)\n    return sum(nums)",
+            "test_gen": "def generate_test_cases(seed, scale): return [([1, 2],)]",
+        }
+
+        def mock_paced_6tuple(sys_p, user_p):
+            return (
+                "### SOLVE_BRUTE\ndef solve_brute(nums):\n    return sum(nums)",
+                "gemini-3.1-flash-lite",
+                0.2,
+                2,
+                True,
+                "rate_limit: 429",
+            )
+
+        ok, new_blocks, prov, calls = regenerate_syntax_component(
+            component_name="solve_brute",
+            blocks=blocks,
+            cluster_id="FC_01_MICRO_CORRECTNESS",
+            subtype="Type A: sliding-window extrema",
+            seed=42,
+            llm_caller=mock_paced_6tuple,
+            original_error="SyntaxError",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(calls, 2)
+        self.assertTrue(prov["fallback_used"])
+        self.assertEqual(prov["model_name"], "gemini-3.1-flash-lite")
+        self.assertIn("rate_limit", prov["fallback_reason"])
 
 
 if __name__ == "__main__":
