@@ -269,6 +269,17 @@ def run_uniform_generation_pipeline(
                         original_error=err_msg,
                     )
                     metrics.record_syntax_retry_api_calls(retry_calls)
+                    if retry_prov.get("fallback_used"):
+                        gen_fallback_used = True
+                        retry_reason = retry_prov.get("fallback_reason", "")
+                        gen_fallback_reason = (
+                            f"{gen_fallback_reason} | SyntaxRetry: {retry_reason}".strip(" |")
+                            if retry_reason
+                            else (gen_fallback_reason or "SyntaxRetry fallback activated")
+                        )
+                        retry_model = retry_prov.get("model_name", "")
+                        if retry_model and retry_model != primary_model_name:
+                            effective_model = retry_model
                     if retry_ok:
                         blocks = new_blocks
                         full_code = f"{blocks['solve_opt']}\n\n{blocks['solve_brute']}\n\n{blocks['test_gen']}"

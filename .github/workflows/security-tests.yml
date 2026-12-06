@@ -2,7 +2,7 @@ name: Security Sandbox & Pipeline Tests
 
 on:
   push:
-    branches: [main, "sec/*"]
+    branches: [main, "sec/*", "maintenance/*"]
   pull_request:
     branches: [main]
 

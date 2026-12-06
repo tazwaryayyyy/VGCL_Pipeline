@@ -5,7 +5,9 @@ Kaggle-side Probing Script for VGCL Phase 0.
 Executes real base-model probing (Qwen/Qwen2.5-1.5B-Instruct) in the Kaggle GPU
 environment on candidates generated locally. Preserves strict causal attribution,
 frozen probing policy parameters, deterministic failure evidence classification,
-and cryptographic provenance hashes without running or downloading model weights locally.
+and SHA-256 content-integrity digests without running or downloading model weights locally.
+Note: ``probe_result_hash`` is an unkeyed SHA-256[:16] content-integrity checksum,
+not cryptographic origin authentication.
 
 Usage:
     python kaggle_probe.py --input data/v7_probe_manifest.jsonl --output data/v7_kaggle_probe_results.jsonl

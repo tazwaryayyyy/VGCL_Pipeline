@@ -629,8 +629,10 @@ def check_primary_eligibility(
         elif isinstance(target_evidence_raw, dict):
             target_evidence = target_evidence_raw
 
-        if not target_evidence or "exception_type" not in target_evidence:
+        if not isinstance(target_evidence, dict) or not isinstance(target_evidence.get("exception_type"), str) or not target_evidence["exception_type"].strip():
             reasons.append("Missing or unparseable target_evidence in probe record")
+        elif "error_msg" in target_evidence and not isinstance(target_evidence["error_msg"], str):
+            reasons.append("Malformed error_msg in target_evidence")
 
         allowed_subtypes = canonical_cluster_compat.get(target_cluster, [])
         if declared_subtype not in allowed_subtypes:
@@ -650,10 +652,11 @@ def check_primary_eligibility(
     else:
         raise ValueError(f"Unknown condition_type: '{condition_type}'. Must be 'TARGETED' or 'UNIFORM'.")
 
+    any_fallback = fallback_used or fb_p1 or fb_p2
     is_primary = len(reasons) == 0
     if is_primary:
         status = "PRIMARY_ELIGIBLE"
-    elif ver_status == "APPROVED" and (fallback_used or d.get("target_validation_status") == "UNVERIFIED"):
+    elif ver_status == "APPROVED" and (any_fallback or d.get("target_validation_status") == "UNVERIFIED"):
         status = "AUXILIARY_NON_PRIMARY"
     else:
         status = "REJECTED"
