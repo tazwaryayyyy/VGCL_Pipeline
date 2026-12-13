@@ -27,7 +27,7 @@ jobs:
       - name: Install runtime test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest numpy pyyaml python-dotenv openai
+          python -m pip install -r requirements.txt
       - name: Pull pinned sandbox container image (immutable digest)
         run: docker pull python@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
       - name: Compile check

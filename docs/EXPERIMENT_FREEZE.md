@@ -1,20 +1,20 @@
 # VGCL Phase 0: Authoritative Experiment Freeze Specification
 
-## Archival Freeze & V9 Maintenance Candidate Overview
+## Current Status: Frozen (V9 Integrity Freeze — tag `phase0-experiment-freeze-v9`). Fine-tuning was never executed.
 
 | Metadata Field | Authoritative Value |
 | :--- | :--- |
 | **Methodology Freeze Tag (V7)** | `phase0-experiment-freeze-v7` (`98398d6e49736d83fa3c39560d4d556a8a760419`, `2026-09-11`) |
 | **Documentation Commit (V7)** | `acbea4949747a0966c2cc059418f960f5c506545` (`acbea49`) |
 | **Security Freeze Tag (V8)** | `phase0-experiment-freeze-v8` (`main` `126ed4351ef2a7176b94004babaafb2ad7dad968`, `2026-11-19`) |
-| **V9 Maintenance Candidate** | PR #1, implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`, merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02` (implementation-integrity pass; no V9 tag created yet) |
-| **Development Status** | **V7/V8 FROZEN BASELINE + V9 INTEGRITY CANDIDATE** |
-| **Automated Test Suite (Current)** | **208 collected** across `pytest.ini` (106 in `test_phase0_pipeline.py`, 94 in `test_security_sandbox.py`, 3 in `legacy/test_patch_targets.py`, 5 in `legacy/test_production_engine.py`). GitHub Actions run `47627534131` green across all 4 jobs; local Windows (Docker Desktop stopped): 158 passed, 10 failed (`SandboxUnavailableError`), 40 skipped. *(Historical V7: 77 tests in `test_phase0_pipeline.py`; V8: 179 tests across `pytest.ini`.)* |
+| **V9 Integrity Freeze Tag** | `phase0-experiment-freeze-v9` (PR #1 implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`, merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02`, finalized with `requirements.txt` / doc / test-discovery alignment) |
+| **Development Status** | **Frozen (`phase0-experiment-freeze-v9`). Fine-tuning was never executed.** |
+| **Automated Test Suite (`pytest.ini`)** | Configured across `test_phase0_pipeline.py` and `test_security_sandbox.py` (`legacy/`, `.git`, `.venv`, `data` excluded via `norecursedirs`). *(Historical baselines: V7 had 77 tests in `test_phase0_pipeline.py`; V8 had 179 tests across `pytest.ini`; PR #1 had 208 tests including legacy.)* |
 | **Bytecode Compilation** | **Clean** (`python -m compileall -q -x "(\.venv|legacy/salvage_and_audit\.py|legacy/test_llm\.py)" .`, exit code 0) |
 | **Primary Generator Model** | `gemini-3.6-flash` (temperature `0.4`, `15 RPM` client pacing, `30.0s` timeout) |
 | **Fallback Generator Models** | `[gemini-3.1-flash-lite, gemini-3.5-flash-lite, gemini-flash-latest]` (auxiliary-isolated) |
 | **Frozen Base Model** | `Qwen/Qwen2.5-1.5B-Instruct` (`trust_remote_code=False`) |
-| **Base Model Probing Policy** | Greedy Pass@1 ($T=0.0$), Sampled Pass@10 ($k=10, T=0.8$, top-$p=0.95$, `max_new_tokens=512`, `policy_version="v1.0_qwen25_1.5b_instruct"`) |
+| **Base Model Probing Policy** | `pass1` = 1 greedy completion ($T=0.0$); `pass10` = mixed-decoding 10-completion union (`1` greedy at $T=0.0$ + `9` sampled at $T=0.8$, top-$p=0.95$, `max_new_tokens=512`, `policy_version="v1.0_qwen25_1.5b_instruct"`), ensuring `pass1 <= pass10`; records `tokenizer_name_or_path` and `tokenizer_vocab_size` (no `tokenizer_hash` or `model_weight_hash`) |
 | **Generation Seed Policy** | `targeted_initial_seed=1000`, `uniform_initial_seed=5000` (`generation_manifest.py` / `phase0_calibration/config.yaml`) |
 | **Candidate Execution Sandbox** | Fail-closed `isolated_executor.py` (`ContainerSandbox` pinned by `@sha256` digest or `LinuxNamespaceSandbox` + seccomp-BPF) |
 | **Probing Environment** | Remote GPU runner (`kaggle_probe.py`) with compliant sandbox preflight |
@@ -25,17 +25,17 @@
 
 ---
 
-## Frozen Specification vs. V9 Maintenance Candidate
+## Frozen Specification (`phase0-experiment-freeze-v9`)
 
 Experimental methodology development on the VGCL Pipeline was frozen on 11 September 2026 (V7). On 19 November 2026 (V8), a security-hardening freeze replaced in-process `exec()` and ad-hoc multiprocessing workers with fail-closed OS/container execution isolation in `isolated_executor.py`.
 
-The V9 maintenance candidate (PR #1, implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`) does **not** alter the frozen research hypothesis, prompts, model identities, probing policy, failure-cluster definitions, differential oracle contracts, or `isolated_executor.py`. It corrects implementation defects discovered during audit across:
+The V9 Integrity Freeze (`phase0-experiment-freeze-v9`, building on PR #1 `1e83162e95f6e4cd839c60b551c079c92eb6f16c`) does **not** alter the frozen research hypothesis, prompts, model identities, probing policy, failure-cluster definitions, differential oracle contracts, or `isolated_executor.py`. It corrects implementation defects discovered during audit across:
 
 1. **Statistical analysis** (`statistical_analysis.py`): exact Student-t tail computation, missing-endpoint and input validation, descriptive-only handling for underpowered/zero-variance comparisons, tier-scoped Holm-Bonferroni adjustment, and synthetic-demo provenance guarding.
 2. **Remote probe ingestion & eligibility** (`merge_probe_results.py`, `quality_gates.py`, `kaggle_probe.py`): canonical `raw_probe_result` schema/bounds verification, local-ledger condition reconciliation, outer metadata cross-checking, `failure_mapper.classify_failure` verification, duplicate-merge rejection, atomic batch commit, and strict `target_evidence["exception_type"]` validation.
 3. **Syntax-retry fallback tracking** (`syntax_repair.py`, `targeted_generation.py`, `uniform_generation.py`): unpacking compatibility for 6-tuple `_call_llm_paced` returns and propagation of syntax-retry fallbacks into `fallback_used` provenance.
 
-This implementation-integrity candidate does **not** produce empirical training results. PR #1 and merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02` merge the implementation onto `main`; no V9 empirical or implementation tag has been created.
+This implementation-integrity freeze does **not** produce empirical training results. Fine-tuning was never executed.
 
 ---
 
@@ -53,7 +53,7 @@ The central research hypothesis formulated for this project is:
 
 ---
 
-## Architectural Specification (V7 + V8 + V9 Candidate State)
+## Architectural Specification (V7 + V8 + V9 Integrity Freeze)
 
 ```
 +-------------------------------------------------------------------------------+
@@ -82,8 +82,8 @@ The central research hypothesis formulated for this project is:
 |     container or Linux namespace sandbox exists                               |
 |  2. Ingest Candidates from data/v7_probe_manifest.jsonl (--input)             |
 |  3. Load Frozen Qwen/Qwen2.5-1.5B-Instruct (trust_remote_code=False)           |
-|  4. Execute Greedy Pass@1 and Sampled Pass@10 (k=10, T=0.8, top-p=0.95)       |
-|  5. Evaluate candidate, reference, and test_gen in separate sandboxes         |
+|  4. Execute pass1 (1 greedy, T=0.0) & pass10 (1 greedy + 9 sampled, T=0.8)    |
+|  5. Evaluate generate_test_cases, solve, solve_brute via isolated_executor.py |
 |  6. Deterministic Failure Classification (FC_01 through FC_08)                |
 |  7. Compute Unkeyed SHA-256[:16] Content-Integrity Digest & Policy Hashes     |
 |  8. Export Probe Results to data/v7_kaggle_probe_results.jsonl (--output)     |
@@ -166,7 +166,7 @@ The central research hypothesis formulated for this project is:
 
 ---
 
-## Chronological Evolution: V1 through V9 Freeze Candidate
+## Chronological Evolution: V1 through V9 Integrity Freeze
 
 - **Phase 0 Prototype (Pre-Freeze)**: Unstratified paradigm prompting; no base-model probing, deduplication, or verification gates.
 - **V1 (`phase0-experiment-freeze-v1`, `d0a6570`)**: Initial pipeline freeze; later audit found HumanEval/MBPP-test items in calibration data.
@@ -177,7 +177,7 @@ The central research hypothesis formulated for this project is:
 - **V6 (`phase0-experiment-freeze-v6`, `98c9969`)**: Replaced PRNG difficulty with `BaseModelProber` (`Qwen/Qwen2.5-1.5B-Instruct`), added `failure_mapper.py`, `target_validation_status`/`target_evidence`, and `CLUSTER_SUBTYPE_COMPATIBILITY`.
 - **V7 (`phase0-experiment-freeze-v7`, `98398d6e49736d83fa3c39560d4d556a8a760419`, 2026-09-11)**: Split local generation and remote Kaggle probing (`kaggle_probe.py`, `merge_probe_results.py`), added local Qwen hardware guard, authoritative `check_primary_eligibility`, and symmetric uniform control (`77/77` tests in `test_phase0_pipeline.py`).
 - **V8 (`phase0-experiment-freeze-v8`, `126ed4351ef2a7176b94004babaafb2ad7dad968`, 2026-11-19)**: Replaced in-process `exec()` and `multiprocessing` + `pickle` with fail-closed `isolated_executor.py`, enforced `trust_remote_code=False`, added `SECURITY.md`, `pytest.ini`, CI matrix, and `test_security_sandbox.py` (`179` tests across `pytest.ini`).
-- **V9 Integrity Maintenance Candidate (PR #1, `1e83162e95f6e4cd839c60b551c079c92eb6f16c`)**: Replaced misnamed normal-tail statistical test with exact Student-t Welch/paired inference, disabled inference on `n < 2`/zero-variance, removed zero control fallback, guarded synthetic demo output, reconciled `merge_probe_results.py` against canonical `raw_probe_result` and the local SQLite ledger with atomic batch validation, tightened `quality_gates.py` evidence/fallback checks, fixed 6-tuple syntax-retry fallback tracking, and expanded `test_phase0_pipeline.py` to 106 tests (`208` collected across `pytest.ini`).
+- **V9 Integrity Freeze (`phase0-experiment-freeze-v9`, building on PR #1 `1e83162e95f6e4cd839c60b551c079c92eb6f16c`)**: Replaced misnamed normal-tail statistical test with exact Student-t Welch/paired inference, disabled inference on `n < 2`/zero-variance, removed zero control fallback, guarded synthetic demo output, reconciled `merge_probe_results.py` against canonical `raw_probe_result` and the local SQLite ledger with atomic batch validation, tightened `quality_gates.py` evidence/fallback checks, fixed 6-tuple syntax-retry fallback tracking, clarified mixed-decoding `pass10` and fingerprint metadata, added `requirements.txt` / `requirements-probing.txt`, and excluded `legacy/` in `pytest.ini`.
 
 ---
 
@@ -186,7 +186,7 @@ The central research hypothesis formulated for this project is:
 - **Research Methodology Freeze (V7)**: Tag `phase0-experiment-freeze-v7` → `98398d6e49736d83fa3c39560d4d556a8a760419`
 - **V7 Documentation Update**: Commit `acbea4949747a0966c2cc059418f960f5c506545`
 - **Security Hardening Freeze (V8)**: Tag `phase0-experiment-freeze-v8` → `d4e63ee3c9b8ed10fd53149ab3c2c1d2acae141c` (pointing to `126ed4351ef2a7176b94004babaafb2ad7dad968`)
-- **V9 Implementation Candidate**: PR #1 implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`; merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02` (untagged freeze candidate)
+- **V9 Integrity Freeze (`phase0-experiment-freeze-v9`)**: Built on PR #1 implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c` (merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02`) and tagged `phase0-experiment-freeze-v9`. Fine-tuning was never executed.
 
 ---
 

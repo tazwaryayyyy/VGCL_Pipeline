@@ -2,25 +2,25 @@
 
 ## Executive Notice
 
-This document records the architectural and behavioral migrations across **VGCL Phase 0** through the V7 experimental freeze (`phase0-experiment-freeze-v7`, `98398d6e49736d83fa3c39560d4d556a8a760419`, 11 September 2026), the V8 security-hardening freeze (`phase0-experiment-freeze-v8`, `126ed4351ef2a7176b94004babaafb2ad7dad968`, 19 November 2026), and the V9 integrity maintenance candidate (PR #1, implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`, merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02`, untagged).
+This document records the architectural and behavioral migrations across **VGCL Phase 0** through the V7 experimental freeze (`phase0-experiment-freeze-v7`, `98398d6e49736d83fa3c39560d4d556a8a760419`, 11 September 2026), the V8 security-hardening freeze (`phase0-experiment-freeze-v8`, `126ed4351ef2a7176b94004babaafb2ad7dad968`, 19 November 2026), and the **V9 Integrity Freeze (`phase0-experiment-freeze-v9`)** (building on PR #1 `1e83162e95f6e4cd839c60b551c079c92eb6f16c`, merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02`).
 
-No empirical fine-tuning comparison has been executed. These migration notes describe software, data-contract, and methodological integrity transitions rather than empirical model training outcomes.
+Current Status: Frozen (V9 Integrity Freeze — tag `phase0-experiment-freeze-v9`). Fine-tuning was never executed. These migration notes describe software, data-contract, and methodological integrity transitions rather than empirical model training outcomes.
 
 ---
 
-## 1. Summary of Major Systemic Migrations (V1–V9 Candidate)
+## 1. Summary of Major Systemic Migrations (V1–V9)
 
 1. **V1–V2 (Calibration Leakage Removal)**: Excluded HumanEval and MBPP-test from calibration; restricted calibration to `google-research-datasets/mbpp` (`train` split).
 2. **V3–V5 (Verification & Scale Hardening)**: Added AST reference independence (`0.85`), Types A–F subtype checks, 1-shot syntax repair, `EXPERIMENTAL_GENERATOR_POLICY`, Phase A complexity-aware scale caps ($N \le 5$ / $N \le 8$), and Phase B multi-scale AST regime validation ($N \ge 5000$).
 3. **V6 (Real Probing & Target Attribution)**: Replaced PRNG difficulty simulation with `BaseModelProber` (`Qwen/Qwen2.5-1.5B-Instruct`), added deterministic failure classification (`failure_mapper.py`), and added `CLUSTER_SUBTYPE_COMPATIBILITY`.
 4. **V7 (Two-Stage Probing & Primary Gating)**: Split local generation (`--mode local` -> `data/v7_probe_manifest.jsonl`) from remote GPU probing (`kaggle_probe.py`) and local ingestion (`merge_probe_results.py`), added the local Qwen hardware guard, quarantined fallback outputs to `data/v7_auxiliary_curriculum.jsonl`, and enforced control symmetry (`uniform_generation.py`).
 5. **V8 (Fail-Closed Execution Isolation)**: Replaced in-process `exec()` and `multiprocessing` + `pickle` with `isolated_executor.py` (`ContainerSandbox` pinned by `@sha256` digest and `LinuxNamespaceSandbox` + seccomp-BPF), separate sandbox invocations per untrusted function, lossless tagged JSON IPC, and `trust_remote_code=False`.
-6. **V9 Maintenance Candidate (Statistical, Probe-Ingestion & Fallback Provenance Integrity)**: Fixed statistical test math/API/validation, closed outer-metadata spoofing paths in `merge_probe_results.py`, tightened `quality_gates.py`, and fixed 6-tuple syntax-retry fallback propagation.
+6. **V9 Integrity Freeze (`phase0-experiment-freeze-v9`)**: Fixed statistical test math/API/validation, closed outer-metadata spoofing paths in `merge_probe_results.py`, tightened `quality_gates.py`, fixed 6-tuple syntax-retry fallback propagation, clarified mixed-decoding `pass10` and fingerprint metadata, added `requirements.txt` / `requirements-probing.txt`, and excluded `legacy/` in `pytest.ini`.
 
 ### Detailed V1-V8 migration rationale
 
 - **Failure targeting replaced thematic prompting.** Early candidates were classified mainly by broad algorithmic themes. V6 introduced `BaseModelProber`, `failure_mapper.py`, and measured target evidence so that a requested cluster was no longer treated as validated target attribution.
-- **PRNG difficulty was replaced by empirical execution.** Earlier pseudo-random difficulty values were not measurements of the frozen base model. V6 defined empirical difficulty as `1.0 - pass10` and used greedy Pass@1 plus sampled Pass@10 results.
+- **PRNG difficulty was replaced by empirical execution.** Earlier pseudo-random difficulty values were not measurements of the frozen base model. V6 defined empirical difficulty as `1.0 - pass10` using greedy `pass1` plus mixed-decoding 10-completion union `pass10`.
 - **Local model loading became a two-stage workflow.** Limited local hardware could not reliably support Qwen weight loading. V7 kept generation and verification local, exported candidates for compliant GPU probing, and required local ingestion of the resulting probe records.
 - **Fallback output became auxiliary state.** Silent fallback to alternative Gemini models introduced generator variance. V7 added two-pass generator/fallback fields and required `quality_gates.check_primary_eligibility()` to exclude fallback-produced candidates from primary eligibility.
 - **Subtype scheduling became cluster-compatible.** Unconstrained retries could drift to easily generated subtypes unrelated to the requested failure. V6 and later releases enforce `CLUSTER_SUBTYPE_COMPATIBILITY` and route incompatible candidates to auxiliary or rejected status.
@@ -28,7 +28,7 @@ No empirical fine-tuning comparison has been executed. These migration notes des
 
 ---
 
-## 2. V9 Maintenance Candidate Behavioral & API Changes (`1e83162e95f6e4cd839c60b551c079c92eb6f16c`)
+## 2. V9 Integrity Freeze Behavioral & API Changes (`phase0-experiment-freeze-v9`)
 
 No automatic migration utility is provided; callers and historical fixtures that violate the stricter V9 contracts must be updated explicitly.
 
@@ -100,6 +100,6 @@ python kaggle_probe.py --input data/v7_probe_manifest.jsonl --output data/v7_kag
 # 4. Local Ingestion & Primary Eligibility Merge
 python merge_probe_results.py --probes data/v7_kaggle_probe_results.jsonl
 
-# 5. Full Integration & Security Test Verification (208 tests across pytest.ini; requires compliant sandbox)
+# 5. Full Integration & Security Test Verification (`test_phase0_pipeline.py` + `test_security_sandbox.py`; requires compliant sandbox)
 VGCL_REQUIRE_SANDBOX=1 pytest -v
 ```

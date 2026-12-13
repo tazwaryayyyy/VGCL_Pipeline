@@ -41,6 +41,22 @@ from targeted_generation import SUBTYPES, SubtypeScheduler
 from transfer_matrix import TransferMatrixCalculator
 
 
+def _skip_if_sandbox_unavailable(test_case: unittest.TestCase) -> None:
+    """Skip live-sandbox integration tests locally when no compliant backend is available.
+
+    When VGCL_REQUIRE_SANDBOX=1 (e.g. CI), this is a no-op so missing sandbox
+    infrastructure fails closed instead of skipping.
+    """
+    if os.environ.get("VGCL_REQUIRE_SANDBOX") == "1":
+        return
+    from isolated_executor import SandboxUnavailableError, get_active_sandbox
+
+    try:
+        get_active_sandbox()
+    except SandboxUnavailableError as exc:
+        test_case.skipTest(f"No compliant sandbox backend on this host: {exc}")
+
+
 class TestPhase0Pipeline(unittest.TestCase):
 
     def setUp(self):
@@ -66,6 +82,7 @@ class TestPhase0Pipeline(unittest.TestCase):
         self.assertEqual(rec.cluster_id, "FC_04_BOUNDS_VIOLATION")
 
     def test_verification_oracle_success(self):
+        _skip_if_sandbox_unavailable(self)
         oracle = VerificationOracle(quarantine_dir=self.quarantine_dir)
         valid_code = (
             "def solve(nums):\n    return sum(nums)\n\n"
@@ -85,6 +102,7 @@ class TestPhase0Pipeline(unittest.TestCase):
         self.assertTrue(res["phase_b_pass"])
 
     def test_verification_oracle_mismatch_quarantine(self):
+        _skip_if_sandbox_unavailable(self)
         oracle = VerificationOracle(quarantine_dir=self.quarantine_dir)
         mismatch_code = (
             "def solve(nums):\n    return sum(nums) + 1\n\n"  # Wrong answer!
@@ -334,6 +352,7 @@ class TestPhase0Pipeline(unittest.TestCase):
     def test_oracle_returns_rejection_diagnostics(self):
         """Verifies that the new rejection_diagnostics key is present on both failed and
         successful oracle results, and that its structure is stable and machine-readable."""
+        _skip_if_sandbox_unavailable(self)
         oracle = VerificationOracle(quarantine_dir=self.quarantine_dir)
 
         # Case 1: mismatching code should produce a non-verified result with diagnostics
@@ -598,6 +617,7 @@ class TestPhase0Pipeline(unittest.TestCase):
 
     def test_09_successful_syntax_retry_reaches_oracle(self):
         """Test 9: Successful syntax retry reaches the oracle."""
+        _skip_if_sandbox_unavailable(self)
         oracle = VerificationOracle(quarantine_dir=self.quarantine_dir)
         blocks = {
             "spec": "Calculate sum of numbers.",
@@ -849,6 +869,7 @@ class TestPhase0Pipeline(unittest.TestCase):
 
     def test_23_phase_a_scale_propagation_and_cap_respect(self):
         """Test 23: Phase A explicit scale cap propagation and test admissibility."""
+        _skip_if_sandbox_unavailable(self)
         oracle = VerificationOracle(quarantine_dir=self.quarantine_dir)
         # Pathological brute solver with recursive search triggering cap=5
         code = (
@@ -892,6 +913,7 @@ class TestPhase0Pipeline(unittest.TestCase):
 
     def test_26_phase_a_zero_admissible_cases_diagnostic(self):
         """Test 26: Oracle correctly flags zero admissible cases within cap with explicit diagnostic."""
+        _skip_if_sandbox_unavailable(self)
         oracle = VerificationOracle(quarantine_dir=self.quarantine_dir)
         # Brute solver is recursive (cap=5), but test generator strictly emits dimension 8
         code = (
@@ -1113,6 +1135,8 @@ class TestPhase0Pipeline(unittest.TestCase):
         self.assertEqual(PROBING_POLICY["temperature_pass1"], 0.0)
         self.assertEqual(PROBING_POLICY["temperature_pass10"], 0.8)
         self.assertTrue(len(_PROBING_POLICY_HASH) == 16)
+
+        _skip_if_sandbox_unavailable(self)
 
         # Verify candidate execution engine inside prober
         solve_code = "def solve(nums):\n    return sorted(nums)\n"
@@ -1568,6 +1592,7 @@ class TestPhase0Pipeline(unittest.TestCase):
 
     def test_54_local_targeted_generation_creates_manifest_without_qwen(self):
         """Test 54: Local targeted generation exports candidates to manifest with PENDING_PROBE status, without Qwen."""
+        _skip_if_sandbox_unavailable(self)
         import json
         from unittest.mock import patch
         from targeted_generation import run_targeted_generation_pipeline
@@ -1630,6 +1655,7 @@ class TestPhase0Pipeline(unittest.TestCase):
 
     def test_55_local_uniform_generation_creates_manifest_without_qwen(self):
         """Test 55: Local uniform generation exports control candidates without targeting or Qwen loading."""
+        _skip_if_sandbox_unavailable(self)
         import json
         from unittest.mock import patch
         from uniform_generation import run_uniform_generation_pipeline
@@ -2649,6 +2675,66 @@ class TestSyntaxRetryFallbackIntegrity(unittest.TestCase):
         self.assertTrue(prov["fallback_used"])
         self.assertEqual(prov["model_name"], "gemini-3.1-flash-lite")
         self.assertIn("rate_limit", prov["fallback_reason"])
+
+
+class TestProberContractAndDocs(unittest.TestCase):
+    """Verifies prober docstring/schema fidelity, mixed-decoding contract, and VGCL_REQUIRE_SANDBOX fail-closed behavior."""
+
+    def test_prober_docstring_and_schema_fingerprints(self):
+        from dataclasses import fields
+        import base_model_prober
+        from base_model_prober import PROBING_POLICY, ProbingResult
+
+        doc = (base_model_prober.__doc__ or "").lower()
+        self.assertNotIn("tokenizer hash", doc)
+        field_names = {f.name for f in fields(ProbingResult)}
+        self.assertIn("tokenizer_name_or_path", field_names)
+        self.assertIn("tokenizer_vocab_size", field_names)
+        self.assertNotIn("tokenizer_hash", field_names)
+        self.assertNotIn("model_weight_hash", field_names)
+        self.assertEqual(PROBING_POLICY["k_samples"], 10)
+        self.assertEqual(PROBING_POLICY["temperature_pass1"], 0.0)
+        self.assertEqual(PROBING_POLICY["temperature_pass10"], 0.8)
+
+    def test_merge_schema_enforces_pass1_le_pass10(self):
+        import time
+        from base_model_prober import BASE_MODEL_ID, PROBING_POLICY, _PROBING_POLICY_HASH
+        from merge_probe_results import _validate_raw_probe_schema
+
+        base_payload = {
+            "problem_id": "PROB_PASS_CONTRACT",
+            "base_model_id": BASE_MODEL_ID,
+            "probing_policy_version": PROBING_POLICY["policy_version"],
+            "probing_policy_hash": _PROBING_POLICY_HASH,
+            "probe_timestamp": time.time(),
+            "probe_seeds": [42 * 100 + i for i in range(10)],
+            "pass1": 1.0,
+            "pass10": 1.0,
+            "empirical_difficulty": 0.0,
+            "failure_cluster_id": None,
+            "failure_category": None,
+            "failure_evidence": {},
+            "tokenizer_vocab_size": 151936,
+            "tokenizer_name_or_path": BASE_MODEL_ID,
+        }
+        _validate_raw_probe_schema(base_payload, "PROB_PASS_CONTRACT")
+
+        contradictory = dict(base_payload, pass1=1.0, pass10=0.0, empirical_difficulty=1.0)
+        with self.assertRaises(ValueError):
+            _validate_raw_probe_schema(contradictory, "PROB_PASS_CONTRACT")
+
+    def test_require_sandbox_env_does_not_skip(self):
+        from unittest.mock import patch
+        old_val = os.environ.get("VGCL_REQUIRE_SANDBOX")
+        os.environ["VGCL_REQUIRE_SANDBOX"] = "1"
+        try:
+            with patch("isolated_executor.get_active_sandbox", side_effect=AssertionError("should not probe when VGCL_REQUIRE_SANDBOX=1")):
+                _skip_if_sandbox_unavailable(self)
+        finally:
+            if old_val is None:
+                os.environ.pop("VGCL_REQUIRE_SANDBOX", None)
+            else:
+                os.environ["VGCL_REQUIRE_SANDBOX"] = old_val
 
 
 if __name__ == "__main__":

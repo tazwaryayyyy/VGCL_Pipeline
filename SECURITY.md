@@ -91,5 +91,5 @@ Local sandbox isolation protects the host while running untrusted code, **but do
 
 ## 6. Verification Evidence Scope
 
-- **CI Verification**: GitHub Actions run [`47627534131`](https://github.com/tazwaryayyyy/VGCL_Pipeline/actions/runs/47627534131) ran at implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c` and passed all 4 jobs (`security-tests` on Ubuntu 22.04 Python 3.10, 3.11, 3.12 with `VGCL_REQUIRE_SANDBOX=1` across `linux_ns` and `container`, plus `windows-fail-closed`).
+- **CI Verification**: Configured in GitHub Actions workflow [`security-tests.yml`](https://github.com/tazwaryayyyy/VGCL_Pipeline/actions/workflows/security-tests.yml) (`security-tests` on Ubuntu 22.04 Python 3.10, 3.11, 3.12 with `VGCL_REQUIRE_SANDBOX=1` across `linux_ns` and `container`, plus `windows-fail-closed`).
 - **Scope Boundary**: Passing the regression suites confirms enforcement of declared sandbox, IPC, and probe-reconciliation controls under tested threat scenarios; it does not constitute an independent penetration test, formal verification, or remote cryptographic origin proof.

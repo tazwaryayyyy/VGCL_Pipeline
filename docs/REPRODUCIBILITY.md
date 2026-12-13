@@ -2,7 +2,7 @@
 
 ## I. Executive Summary & Current State
 
-This specification documents the execution protocols, parameters, data contracts, statistical analysis configuration, and verification outcomes of **VGCL Phase 0** across its frozen V7 methodology (`phase0-experiment-freeze-v7`, `98398d6e49736d83fa3c39560d4d556a8a760419`), V8 execution-isolation freeze (`phase0-experiment-freeze-v8`, `126ed4351ef2a7176b94004babaafb2ad7dad968`), and the V9 integrity maintenance candidate (PR #1, implementation commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`, merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02`, untagged).
+This specification documents the execution protocols, parameters, data contracts, statistical analysis configuration, and verification procedures of **VGCL Phase 0** across its frozen V7 methodology (`phase0-experiment-freeze-v7`, `98398d6e49736d83fa3c39560d4d556a8a760419`), V8 execution-isolation freeze (`phase0-experiment-freeze-v8`, `126ed4351ef2a7176b94004babaafb2ad7dad968`), and **V9 Integrity Freeze (`phase0-experiment-freeze-v9`)** (building on PR #1 `1e83162e95f6e4cd839c60b551c079c92eb6f16c`, merge commit `8fb0ab529f0c3e0e34aed87eea249e466d1f0e02`). Fine-tuning was never executed.
 
 The protocol is designed to evaluate the following hypothesis under controlled conditions:
 
@@ -41,8 +41,9 @@ The Phase 0 architecture separates local generation/verification, remote GPU pro
 |                                                                             |
 |    - Preflight: get_active_sandbox() fails closed if no compliant backend   |
 |    - Base Model: Qwen/Qwen2.5-1.5B-Instruct (trust_remote_code=False)       |
-|    - Probing Policy: Greedy Pass@1, Sampled Pass@10 (k=10, T=0.8, top-p=0.95)
-|    - Candidate, reference, and test_gen evaluated via isolated_executor.py  |
+|    - Probing Policy: pass1 = 1 greedy (T=0.0); pass10 = mixed-decoding      |
+|      10-completion union (1 greedy + 9 sampled at T=0.8, top-p=0.95)          |
+|    - generate_test_cases, solve, solve_brute isolated via isolated_executor.py|
 |    - Deterministic failure classification (FC_01 through FC_08)             |
 |    - Outputs probe records with unkeyed SHA-256[:16] content digests        |
 +--------------------------------------+--------------------------------------+
@@ -72,7 +73,7 @@ The Phase 0 architecture separates local generation/verification, remote GPU pro
 
 | Historical behavior | Current implemented protocol |
 | :--- | :--- |
-| Candidate difficulty used PRNG-derived values (`random.uniform`) rather than observed model behavior. | `BaseModelProber` measures greedy Pass@1 and sampled Pass@10 on `Qwen/Qwen2.5-1.5B-Instruct`; empirical difficulty is `1.0 - pass10`. |
+| Candidate difficulty used PRNG-derived values (`random.uniform`) rather than observed model behavior. | `BaseModelProber` measures greedy `pass1` and mixed-decoding 10-completion union `pass10` (1 greedy + 9 sampled) on `Qwen/Qwen2.5-1.5B-Instruct`; empirical difficulty is `1.0 - pass10`. |
 | Pre-V8 candidate/reference/test-generator code ran through in-process `exec()` or multiprocessing paths using `pickle`. | `isolated_executor.py` runs untrusted functions in separate compliant sandbox contexts over bounded tagged JSON IPC with no `pickle` deserialization. |
 | Alternative generator models could enter the same curriculum stream when API fallbacks occurred. | Pass 1, Pass 2, and syntax-retry fallback provenance are recorded; fallback-produced candidates are routed to auxiliary datasets. |
 | Model loading used earlier permissive trust settings. | Model and tokenizer loading sets `trust_remote_code=False`, and local Qwen weight loading is guarded. |
@@ -88,7 +89,7 @@ The Phase 0 architecture separates local generation/verification, remote GPU pro
 | :--- | :--- | :--- |
 | **Primary Generator** | `gemini-3.6-flash` | Temperature: `0.4`, Pacing: `15 RPM`, Timeout: `30.0s` |
 | **Fallback Generators** | `[gemini-3.1-flash-lite, gemini-3.5-flash-lite, gemini-flash-latest]` | Invoked on rate limit / quota / error fallback across Pass 1, Pass 2, or syntax retry; isolated to auxiliary datasets |
-| **Frozen Base Model** | `Qwen/Qwen2.5-1.5B-Instruct` | Greedy Pass@1 ($T=0.0$), Sampled Pass@10 ($k=10, T=0.8$, top-$p=0.95$, `max_new_tokens=512`, `trust_remote_code=False`) |
+| **Frozen Base Model** | `Qwen/Qwen2.5-1.5B-Instruct` | Greedy `pass1` ($T=0.0$); mixed-decoding `pass10` union (1 greedy + 9 sampled at $T=0.8$, top-$p=0.95$, `max_new_tokens=512`, `trust_remote_code=False`); records `tokenizer_name_or_path` & `tokenizer_vocab_size` (no `tokenizer_hash` / `model_weight_hash`) |
 | **Probing Policy Hash** | `_PROBING_POLICY_HASH` | `SHA-256[:16]` of canonical JSON `PROBING_POLICY` (`policy_version="v1.0_qwen25_1.5b_instruct"`) |
 | **Initial Seed Policy** | `generation_manifest.py` / `config.yaml` | `targeted_initial_seed=1000`, `uniform_initial_seed=5000` |
 
@@ -161,7 +162,17 @@ Recorded for reference only; **this fine-tuning study has not been executed**:
 
 ---
 
-## VI. Verification Commands & Recorded Outcomes
+## VI. Setup, Verification Commands & CI Policy
+
+### Dependency Installation
+
+```bash
+# Core pipeline and test dependencies (CI & local CPU)
+python -m pip install -r requirements.txt
+
+# Optional GPU probing & phase0_calibration extras
+python -m pip install -r requirements-probing.txt
+```
 
 ### Verification Commands
 
@@ -169,31 +180,26 @@ Recorded for reference only; **this fine-tuning study has not been executed**:
 # 1. Verify compilation (matching CI exclusions)
 python -m compileall -q -x "(\.venv|legacy/salvage_and_audit\.py|legacy/test_llm\.py)" .
 
-# 2. Verify whitespace / patch cleanliness
-git diff --check
-
-# 3. Verify reference independence calibration fixture (11 assertions)
+# 2. Verify reference independence calibration fixture (11 assertions)
 python phase0_calibration/reference_fixture.py
 
-# 4. Verify local Qwen guard fails closed locally (raises RuntimeError)
+# 3. Verify local Qwen guard fails closed locally (raises RuntimeError)
 python -c "from base_model_prober import BaseModelProber; p = BaseModelProber(); p._ensure_model()"
 
-# 5. Run full suite (requires compliant Docker/Podman or Linux namespace sandbox)
+# 4. Run full suite (fail-closed sandbox required)
 VGCL_REQUIRE_SANDBOX=1 pytest -v
 
-# 6. Run suites individually
+# 5. Run suites individually (without VGCL_REQUIRE_SANDBOX=1, live-sandbox tests skip when no backend exists)
 pytest test_phase0_pipeline.py -v
 pytest test_security_sandbox.py -v
 ```
 
-### Observed Test & CI Outcomes (Commit `1e83162e95f6e4cd839c60b551c079c92eb6f16c`)
+### CI Configuration ([`security-tests.yml`](https://github.com/tazwaryayyyy/VGCL_Pipeline/actions/workflows/security-tests.yml))
 
-| Environment | Command / Scope | Observed Outcome |
+| Environment | Command / Scope | Behavior / Policy |
 | :--- | :--- | :--- |
-| **Local Windows Host** (Docker Desktop stopped) | `pytest -v` | **208 collected: 158 passed, 10 failed, 40 skipped.** All 10 failures raised `SandboxUnavailableError: docker daemon unreachable` (9 live-sandbox tests in `test_phase0_pipeline.py`, 1 in `legacy/test_production_engine.py::test_full_sandbox_verification`). |
-| **Local Windows Host** (Docker Desktop stopped) | `pytest test_phase0_pipeline.py -v` | **106 collected: 97 passed, 9 failed, 0 skipped.** All 29 new regression tests (`TestStatisticalAnalysisIntegrity`, `TestProbeResultIntegrity`, `TestSyntaxRetryFallbackIntegrity`) passed. |
-| **Local Windows Host** (Docker Desktop stopped) | `pytest test_security_sandbox.py -v` | **94 collected: 54 passed, 0 failed, 40 skipped** (31 container/integration skipped due to unreachable Docker daemon; 9 Linux seccomp integration tests skipped on `win32`). |
-| **Local Windows Host** | Static & guard checks | `compileall` exit `0`; `git diff --check` exit `0`; `reference_fixture.py` `11/11` passed (`707762ab31720b7c`); local Qwen guard exited `1` with `RuntimeError: [VGCL LOCAL GUARD]`. |
-| **GitHub Actions CI** (Run [`47627534131`](https://github.com/tazwaryayyyy/VGCL_Pipeline/actions/runs/47627534131)) | Ubuntu 22.04 (Python 3.10, 3.11, 3.12) + Windows fail-closed | **All 4 jobs completed with `conclusion: success`**: `compileall`, `linux_ns` + `VGCL_REQUIRE_SANDBOX=1`, `container` (`python@sha256:5e2bdb1b...`) + `VGCL_REQUIRE_SANDBOX=1` on `test_security_sandbox.py` and full `pytest -v`, plus Windows `test_19_fail_closed_deterministic_backend_policy`. *(Raw Ubuntu job logs are access-restricted via unauthenticated API, so exact CI per-test counts are not quoted beyond job success.)* |
+| **GitHub Actions CI (`security-tests`)** | Ubuntu 22.04 (Python 3.10, 3.11, 3.12) | Installs `requirements.txt`, pulls `python@sha256:5e2bdb1b...`, runs `compileall`, `VGCL_SANDBOX_BACKEND=linux_ns VGCL_REQUIRE_SANDBOX=1 pytest test_security_sandbox.py -v`, `VGCL_SANDBOX_BACKEND=container VGCL_REQUIRE_SANDBOX=1 pytest test_security_sandbox.py -v`, and `VGCL_SANDBOX_BACKEND=container VGCL_REQUIRE_SANDBOX=1 pytest -v`. |
+| **GitHub Actions CI (`windows-fail-closed`)** | `windows-latest` (Python 3.12) | Installs `numpy pyyaml` and runs `python -m unittest test_security_sandbox.TestSecuritySandbox.test_19_fail_closed_deterministic_backend_policy -v`. |
+| **Local Host (`VGCL_REQUIRE_SANDBOX` unset)** | `pytest -v` (`pytest.ini` excludes `legacy/`) | Pure unit/policy/statistical/integrity tests always run; live-sandbox integration tests in `test_phase0_pipeline.py` and `test_security_sandbox.py` skip with an explicit reason if no compliant sandbox backend is available locally. |
 
-*(Historical counts for reference: V7 `phase0-experiment-freeze-v7` had 77 tests in `test_phase0_pipeline.py`; V8 `phase0-experiment-freeze-v8` had 179 tests across `pytest.ini`.)*
+*(Historical baselines: V7 `phase0-experiment-freeze-v7` had 77 tests in `test_phase0_pipeline.py`; V8 `phase0-experiment-freeze-v8` had 179 tests across `pytest.ini`; PR #1 `1e83162e95f6e4cd839c60b551c079c92eb6f16c` ran 208 tests including legacy.)*

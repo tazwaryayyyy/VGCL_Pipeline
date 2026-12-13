@@ -9,8 +9,8 @@ through the existing VerificationOracle.
 Scientific contract:
   - All measurements are produced by the frozen base model theta_base.
   - No PRNG simulation is used.
-  - Every probing session is recorded with model ID, tokenizer hash,
-    decoding config, and seed list.
+  - Every probing session records base_model_id, probing_policy_hash, tokenizer
+    name/vocab size, decoding config, and seed list (no tokenizer/weight hash).
   - Failure evidence is deterministically classified and returned for
     use as targeted-generation context.
 
@@ -40,12 +40,12 @@ BASE_MODEL_ID: str = "Qwen/Qwen2.5-1.5B-Instruct"
 PROBING_POLICY: Dict[str, Any] = {
     "model_id": BASE_MODEL_ID,
     "max_new_tokens": 512,
-    "temperature_pass1": 0.0,   # greedy for Pass@1
-    "temperature_pass10": 0.8,  # sampled for Pass@10
+    "temperature_pass1": 0.0,   # greedy completion (sample 0) for Pass@1
+    "temperature_pass10": 0.8,  # sampled completions (samples 1..9) for mixed-decoding pass10
     "top_p": 0.95,
     "do_sample_pass1": False,
     "do_sample_pass10": True,
-    "k_samples": 10,            # number of samples for Pass@10
+    "k_samples": 10,            # 1 greedy + 9 sampled completions union (pass1 <= pass10)
     "policy_version": "v1.0_qwen25_1.5b_instruct",
 }
 
@@ -284,11 +284,11 @@ class BaseModelProber:
         seed: int,
     ) -> ProbingResult:
         """
-        Runs real base-model probing for Pass@1 and Pass@10.
+        Runs base-model probing for Pass@1 and mixed-decoding 10-completion union (pass10).
 
-        Pass@1 uses greedy decoding (temperature=0, deterministic).
-        Pass@10 uses k=10 sampled completions at temperature=0.8.
-        empirical_difficulty = 1.0 - pass10.
+        pass1 uses 1 greedy completion (temperature=0.0, deterministic).
+        pass10 takes the union of that greedy completion + 9 sampled completions (T=0.8, top_p=0.95),
+        guaranteeing pass1 <= pass10 by construction; empirical_difficulty = 1.0 - pass10.
 
         Failure evidence is derived from the last failing execution.
         """
@@ -323,7 +323,7 @@ class BaseModelProber:
         )
         pass1 = 1.0 if pass1_passed else 0.0
 
-        # --- Pass@10 (sampled, k independent samples) ---
+        # --- Mixed-decoding pass10 union (1 greedy + 9 sampled completions) ---
         any_passed = pass1_passed  # greedy counts as first sample
         last_fail_exc = exc1 if not pass1_passed else ""
         last_fail_msg = err1 if not pass1_passed else ""
